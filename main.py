@@ -330,29 +330,86 @@ async def checkout(invoice_id: str, request: Request):
     checkout_content = (
         '<div id="expired" class="expired">⌛ Время счёта истекло — создайте новый счёт в боте</div>'
         if expired
-        else f'<a id="pay-button" class="primary" href="{safe_quickpay_url}">💳 Оплатить {amount_text} ₽ картой РФ</a>'
+        else (
+            f'<button id="pay-button" class="primary" type="button" data-quickpay-url="{safe_quickpay_url}">'
+            '<span class="cta-lock" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M12 14v3"/></svg></span>'
+            f'<span class="cta-copy">💳 Оплатить {amount_text} ₽ картой РФ</span>'
+            '<span class="cta-arrow" aria-hidden="true">↗</span></button>'
+        )
     )
     html_page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><title>WorkScope Pay</title>
+<meta name="color-scheme" content="dark"><title>PayCore — защищённая оплата</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{{color-scheme:dark;--bg:#09111c;--card:#111d2b;--line:#24364a;--text:#eff5fc;--muted:#91a2b5;--blue:#478ff0;--green:#55dda0}}
-*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;padding:24px 16px;display:grid;place-items:center;background:radial-gradient(ellipse at 50% -15%,#244565,transparent 55%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
-.wrap{{width:100%;max-width:420px}}.brand{{font-size:14px;font-weight:750;letter-spacing:.1em;color:#c9d8e8;margin:0 0 18px 4px}}.card{{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:25px;box-shadow:0 22px 65px #0005}}
-.badge{{display:inline-block;background:#1b3046;color:#c3dbf3;padding:6px 11px;border-radius:20px;font-size:12px;font-weight:600}}h1{{font-size:22px;line-height:1.3;margin:19px 0 5px}}.inv{{font-size:13px;color:var(--muted)}}.amount{{font-size:34px;font-weight:760;letter-spacing:-.04em;margin:27px 0 5px}}.timer{{font-size:13px;color:var(--muted);margin:0 0 22px}}.primary{{display:block;text-align:center;text-decoration:none;background:linear-gradient(110deg,#3982ed,#4e9cf8);color:#fff;border-radius:14px;padding:16px 12px;font-weight:700;box-shadow:0 8px 25px #2875dd35;transition:transform .15s,filter .15s}}.primary:hover{{filter:brightness(1.08);transform:translateY(-1px)}}.footer{{border-top:1px solid var(--line);margin-top:23px;padding-top:17px;color:var(--muted);font-size:13px;text-align:center}}.expired{{border-radius:12px;background:#3a291c;color:#ffd093;padding:14px;font-size:13px;text-align:center}}#done{{display:none;text-align:center;padding:24px 0 5px;opacity:0;transform:translateY(8px);transition:opacity .4s,transform .4s}}#done.visible{{opacity:1;transform:translateY(0)}}.check{{width:70px;height:70px;border-radius:50%;background:#153c30;color:var(--green);display:grid;place-items:center;font-size:40px;margin:0 auto 15px;animation:pop .45s ease-out}}@keyframes pop{{from{{transform:scale(.5)}}to{{transform:scale(1)}}}}
-</style></head><body><main class="wrap"><div class="brand">WorkScope Pay</div><section class="card" id="checkout">
-<span class="badge">{safe_project}</span><h1>{safe_title}</h1><div class="inv">Счёт №{safe_invoice_id}</div>
+:root{{
+  color-scheme:dark;--text:#f4f6ff;--muted:#a6aec5;--line:rgba(255,255,255,.1);
+  --indigo:#818cf8;--cyan:#67e8f9;--green:#5ee6a8
+}}
+*{{box-sizing:border-box}}
+body{{
+  margin:0;min-height:100vh;padding:28px 18px;display:grid;place-items:center;overflow-x:hidden;
+  background:radial-gradient(ellipse at 14% 12%,rgba(79,70,229,.19),transparent 38%),
+    radial-gradient(ellipse at 88% 82%,rgba(6,182,212,.13),transparent 36%),
+    linear-gradient(135deg,#060913 0%,#0d1326 100%);
+  color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif
+}}
+body::before{{content:"";position:fixed;inset:0;pointer-events:none;background:radial-gradient(circle at 50% 48%,rgba(99,102,241,.07),transparent 48%)}}
+.shell{{position:relative;width:100%;max-width:440px}}
+.brand{{display:flex;align-items:center;gap:11px;margin:0 0 19px 3px;color:#f3f5ff;font-size:17px;font-weight:730;letter-spacing:-.025em}}
+.brand-icon{{width:34px;height:34px;display:grid;place-items:center;border:1px solid rgba(129,140,248,.3);border-radius:11px;background:linear-gradient(145deg,rgba(99,102,241,.22),rgba(34,211,238,.1));box-shadow:0 0 24px rgba(99,102,241,.15)}}
+.brand-icon svg{{width:20px;height:20px;fill:none;stroke:#c7d2fe;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}}
+.card{{padding:26px 25px 21px;border:1px solid var(--line);border-radius:24px;background:rgba(17,24,39,.78);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 24px 80px rgba(0,0,0,.44),inset 0 1px 0 rgba(255,255,255,.035)}}
+.card-head{{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}}
+.project-pill{{display:inline-flex;align-items:center;max-width:65%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:6px 11px;border:1px solid rgba(129,140,248,.24);border-radius:999px;background:rgba(99,102,241,.12);color:#c7d2fe;font-size:12px;font-weight:650}}
+.timer-pill{{display:inline-flex;align-items:center;gap:6px;flex-shrink:0;padding:6px 10px;border:1px solid rgba(255,255,255,.1);border-radius:999px;background:rgba(255,255,255,.045);color:#cbd5e1;font-size:12px;font-variant-numeric:tabular-nums}}
+.timer-pill strong{{color:#edf2ff;font-variant-numeric:tabular-nums;font-weight:650}}
+.timer-pill.is-expired{{border-color:rgba(251,191,36,.28);color:#fcd38d}}
+.inv{{margin-top:16px;color:var(--muted);font-size:13px;letter-spacing:.015em}}
+h1{{margin:5px 0 0;font-size:20px;line-height:1.35;font-weight:620;letter-spacing:-.02em}}
+.amount{{margin:26px 0 24px;font-size:42px;line-height:1.08;font-weight:780;letter-spacing:-.055em;font-variant-numeric:tabular-nums;background:linear-gradient(100deg,#fff 20%,#c7d2fe 65%,#a5f3fc);-webkit-background-clip:text;background-clip:text;color:transparent}}
+.primary{{position:relative;display:flex;align-items:center;justify-content:center;gap:10px;min-height:58px;padding:14px 15px;border:1px solid rgba(255,255,255,.19);border-radius:15px;background:linear-gradient(135deg,#3b82f6,#6366f1);color:#fff;text-align:center;text-decoration:none;font:inherit;font-size:15px;font-weight:720;cursor:pointer;box-shadow:0 9px 30px rgba(59,130,246,.27),inset 0 1px 0 rgba(255,255,255,.24);transition:transform .16s ease,filter .16s ease,box-shadow .16s ease;-webkit-tap-highlight-color:transparent}}
+.primary:hover{{filter:brightness(1.08);transform:translateY(-1px);box-shadow:0 12px 34px rgba(79,70,229,.34),inset 0 1px 0 rgba(255,255,255,.26)}}
+.primary:active{{transform:scale(.975);filter:brightness(.98)}}
+.primary:focus-visible{{outline:2px solid #a5f3fc;outline-offset:3px}}
+.cta-lock svg{{display:block;width:18px;height:18px;fill:none;stroke:#fff;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}}
+.cta-copy{{flex:1}}
+.cta-arrow{{font-size:19px;line-height:1;opacity:.8}}
+.footer{{margin-top:22px;padding-top:17px;border-top:1px solid rgba(255,255,255,.08)}}
+.payment-logos{{display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap}}
+.payment-logos svg{{height:22px;max-width:88px}}
+.payment-logos .mastercard{{max-width:113px}}
+.trust-copy{{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:10px;color:#aeb8ce;font-size:12px}}
+.trust-copy svg{{width:14px;height:14px;fill:none;stroke:#8b9bb8;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}}
+.expired{{border:1px solid rgba(251,191,36,.2);border-radius:13px;background:rgba(120,72,18,.18);color:#fcd38d;padding:14px;font-size:13px;text-align:center}}
+#done{{display:none;text-align:center;padding:26px 0 5px;opacity:0;transform:translateY(8px);transition:opacity .4s ease,transform .4s ease}}
+#done.visible{{opacity:1;transform:translateY(0)}}
+.check{{width:72px;height:72px;border-radius:50%;background:rgba(22,101,68,.34);border:1px solid rgba(94,230,168,.24);color:var(--green);display:grid;place-items:center;font-size:40px;margin:0 auto 14px;animation:pop .45s ease-out;box-shadow:0 0 34px rgba(94,230,168,.12)}}
+@keyframes pop{{from{{transform:scale(.55);opacity:.35}}to{{transform:scale(1);opacity:1}}}}
+@media(max-width:380px){{.card{{padding:22px 19px 18px}}.amount{{font-size:38px}}.primary{{font-size:14px}}}}
+@media(prefers-reduced-motion:reduce){{*,*::before,*::after{{scroll-behavior:auto!important;transition:none!important;animation-duration:.01ms!important}}}}
+</style></head><body><main class="shell">
+<header class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2.8 20 7v5.2c0 4.2-3.2 7.4-8 9-4.8-1.6-8-4.8-8-9V7l8-4.2Z"/><path d="m8.8 12 2.1 2.1 4.5-4.5"/></svg></span><span>PayCore</span></header>
+<section class="card" id="checkout">
+<div class="card-head"><span class="project-pill">{safe_project}</span><div class="timer-pill" aria-label="Время до истечения счёта"><span aria-hidden="true">⏳</span><strong id="timer">30:00</strong></div></div>
+<div class="inv">№{safe_invoice_id}</div><h1>{safe_title}</h1>
 <div class="amount">{amount_text} ₽</div>
-<div class="timer">Счёт действует ещё <strong id="timer">30:00</strong></div>
 {checkout_content}
 <div id="done"><div class="check">✓</div><h2>✅ Оплата получена</h2></div>
-<div class="footer" id="status-footer">Безопасная оплата картой через YooMoney</div>
+<footer class="footer" id="status-footer">
+<div class="payment-logos" aria-label="Поддерживаемые карты">
+<svg viewBox="0 0 68 24" role="img" aria-label="МИР"><defs><linearGradient id="mir-gradient" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#70e0d2"/><stop offset="1" stop-color="#52a7f8"/></linearGradient></defs><text x="2" y="18" fill="url(#mir-gradient)" font-size="19" font-weight="800" font-family="Arial,sans-serif">МИР</text></svg>
+<svg viewBox="0 0 64 24" role="img" aria-label="Visa"><text x="2" y="19" fill="#e9edff" font-size="20" font-style="italic" font-weight="800" font-family="Arial,sans-serif">VISA</text></svg>
+<svg class="mastercard" viewBox="0 0 112 24" role="img" aria-label="Mastercard"><circle cx="12" cy="12" r="9" fill="#eb001b"/><circle cx="23" cy="12" r="9" fill="#f79e1b" fill-opacity=".94"/><text x="36" y="16" fill="#e9edff" font-size="10" font-weight="650" font-family="Arial,sans-serif">Mastercard</text></svg>
+</div>
+<div class="trust-copy"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><span>Защищённое соединение ЮMoney</span></div>
+</footer>
 </section></main>
 <script>
-const invoiceId={json.dumps(invoice_id)}, createdAt={created_ms}, initialStatus={json.dumps(invoice["status"])};
+const invoiceId={json.dumps(invoice_id)}, createdAt={created_ms}, initialStatus={json.dumps(invoice["status"])}, quickpayUrl={json.dumps(quickpay_url)};
 const timer=document.getElementById('timer'), payButton=document.getElementById('pay-button');
-function showExpired(){{if(payButton)payButton.remove();if(timer)timer.textContent='⌛ Время счёта истекло — создайте новый счёт в боте';}}
+if(payButton)payButton.addEventListener('click',event=>{{event.preventDefault();try{{if(typeof window.Telegram?.WebApp?.openLink==='function')window.Telegram?.WebApp?.openLink(quickpayUrl);else window.location.href=quickpayUrl}}catch(error){{console.warn('Telegram could not open YooMoney; using browser navigation',error);window.location.href=quickpayUrl}}}});
+function showExpired(){{if(payButton)payButton.remove();if(timer){{timer.textContent='⌛ Время счёта истекло — создайте новый счёт в боте';timer.classList.add('is-expired')}}}}
 function tick(){{const left=Math.max(0,1800-Math.floor((Date.now()-createdAt)/1000));if(timer)timer.textContent=String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0');if(!left){{showExpired();clearInterval(timerId)}}}}
 let timerId=setInterval(tick,1000);tick();
 function showApproved(){{if(timerId)clearInterval(timerId);if(payButton)payButton.remove();if(timer)timer.parentElement.remove();document.getElementById('status-footer').remove();const done=document.getElementById('done');done.style.display='block';requestAnimationFrame(()=>done.classList.add('visible'));setTimeout(()=>window.Telegram?.WebApp?.close(),2000)}}

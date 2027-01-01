@@ -188,14 +188,26 @@ def test_checkout_is_single_card_payment_with_expiration(client):
     response = client.get(f"/pay/{invoice['invoice_id']}")
     assert response.status_code == 200
     page = response.text
-    assert "WorkScope Pay" in page
+    assert "PayCore" in page
     assert "Подписка WorkScope Pro (30 дней)" in page
     assert "💳 Оплатить" in page
+    assert "rgba(17,24,39,.78)" in page
+    assert "backdrop-filter:blur(20px)" in page
+    assert "linear-gradient(135deg,#3b82f6,#6366f1)" in page
+    assert 'aria-label="МИР"' in page
+    assert 'aria-label="Visa"' in page
+    assert 'aria-label="Mastercard"' in page
+    assert "Защищённое соединение ЮMoney" in page
+    assert 'id="pay-button" class="primary" type="button"' in page
+    assert "window.Telegram?.WebApp?.openLink(quickpayUrl)" in page
+    assert "window.location.href=quickpayUrl" in page
     assert "Банковская карта" not in page
     assert "СБП" not in page
     assert "Телефон" not in page
     quickpay = urlparse(
-        page.split('href="', 1)[1].split('"', 1)[0].replace("&amp;", "&")
+        page.split('data-quickpay-url="', 1)[1]
+        .split('"', 1)[0]
+        .replace("&amp;", "&")
     )
     query = parse_qs(quickpay.query)
     assert quickpay.scheme == "https"
