@@ -68,6 +68,36 @@ def test_status_polling_approves_matching_invoice(client):
     assert status.json()["status"] == "approved"
 
 
+@pytest.mark.parametrize(
+    "location", ["query", "json", "form", "webhook_header", "push_header"]
+)
+def test_push_accepts_secret_from_any_supported_location(client, location):
+    invoice = create_invoice(client)
+    text = f"Поступление {invoice['exact_amount']} ₽"
+    url = "/webhook/yoomoney-push"
+    if location == "query":
+        response = client.post(
+            url, params={"secret": "test-push-secret"}, json={"text": text}
+        )
+    elif location == "json":
+        response = client.post(
+            url, json={"secret": "test-push-secret", "text": text}
+        )
+    elif location == "form":
+        response = client.post(
+            url, data={"secret": "test-push-secret", "text": text}
+        )
+    else:
+        header_name = (
+            "X-Webhook-Secret" if location == "webhook_header" else "X-Push-Secret"
+        )
+        response = client.post(
+            url, headers={header_name: "test-push-secret"}, json={"text": text}
+        )
+    assert response.status_code == 200
+    assert response.json()["invoice_id"] == invoice["invoice_id"]
+
+
 def test_push_delivers_signed_webhook(client, monkeypatch):
     delivered = {}
 

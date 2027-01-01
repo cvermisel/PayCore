@@ -369,7 +369,9 @@ const pollTimer=setInterval(poll,2000);poll();
 
 
 async def _push_credentials(request: Request) -> tuple[str, str]:
-    secret = request.headers.get("X-Push-Secret", "")
+    secret = request.headers.get("X-Webhook-Secret") or request.headers.get(
+        "X-Push-Secret", ""
+    )
     text = ""
     content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
     if content_type == "application/json":
