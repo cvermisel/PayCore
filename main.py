@@ -366,6 +366,19 @@ if(initialStatus==='pending'){{poll();pollTimer=setInterval(poll,2000)}}
 
 @app.post("/webhook/yoomoney-official")
 async def yoomoney_official(request: Request, background_tasks: BackgroundTasks):
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != (
+        "application/x-www-form-urlencoded"
+    ):
+        raise HTTPException(status_code=415, detail="Expected form-encoded notification")
+    parsed_form = parse_qs(
+        (await request.body()).decode("utf-8", errors="replace"),
+        keep_blank_values=True,
+    )
+    form = {name: (values or [""])[0] for name, values in parsed_form.items()}
+    received_hash = form.get("sha1_hash") or form.get("sign") or ""
+    if form.get("test_notification") == "true":
+        return {"ok": True}
+
     YOOMONEY_NOTIFICATION_SECRET = os.getenv(
         "YOOMONEY_NOTIFICATION_SECRET", ""
     ).strip()
@@ -374,14 +387,6 @@ async def yoomoney_official(request: Request, background_tasks: BackgroundTasks)
             status_code=503, detail="YOOMONEY_NOTIFICATION_SECRET is not configured"
         )
 
-    if request.headers.get("content-type", "").split(";", 1)[0].lower() != (
-        "application/x-www-form-urlencoded"
-    ):
-        raise HTTPException(status_code=415, detail="Expected form-encoded notification")
-    fields = parse_qs(
-        (await request.body()).decode("utf-8", errors="replace"),
-        keep_blank_values=True,
-    )
     names = (
         "notification_type",
         "operation_id",
@@ -391,10 +396,9 @@ async def yoomoney_official(request: Request, background_tasks: BackgroundTasks)
         "sender",
         "codepro",
         "label",
-        "sha1_hash",
         "unaccepted",
     )
-    notification = {name: (fields.get(name) or [""])[0] for name in names}
+    notification = {name: form.get(name, "") for name in names}
     signature_payload = "&".join(
         (
             notification.get("notification_type", ""),
@@ -409,13 +413,12 @@ async def yoomoney_official(request: Request, background_tasks: BackgroundTasks)
         )
     )
     expected_hash = hashlib.sha1(signature_payload.encode("utf-8")).hexdigest()
-    received_hash = notification.get("sha1_hash", "")
     if not received_hash or not hmac.compare_digest(expected_hash, received_hash.lower()):
         logger.warning(
             "Rejected YooMoney notification signature: form_keys=%s "
             "notification_type=%r label=%r amount=%r received_sha1_hash=%r "
             "computed_sha1_hash=%r",
-            sorted(fields),
+            sorted(parsed_form),
             notification.get("notification_type", ""),
             notification.get("label", ""),
             notification.get("amount", ""),

@@ -101,6 +101,16 @@ def test_yoomoney_notification_validates_sha1_signature(client):
     assert send_notification(client, fields).status_code == 403
 
 
+def test_yoomoney_notification_accepts_sign_field(client):
+    invoice = create_invoice(client)
+    fields = notification_fields(invoice["invoice_id"], "1.00")
+    fields["sign"] = fields.pop("sha1_hash")
+    response = send_notification(client, fields)
+    assert response.status_code == 200
+    status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
+    assert status.json()["status"] == "approved"
+
+
 def test_yoomoney_notification_matches_by_amount_without_label(client):
     invoice = create_invoice(client)
     response = send_notification(
@@ -115,6 +125,20 @@ def test_signed_empty_label_test_ping_returns_ok(client):
     response = send_notification(client, notification_fields())
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_test_notification_returns_ok_without_approving_invoice(client, monkeypatch):
+    invoice = create_invoice(client)
+    fields = notification_fields(invoice["invoice_id"], str(invoice["exact_amount"]))
+    fields["test_notification"] = "true"
+    fields["sha1_hash"] = "not-a-real-signature"
+    monkeypatch.delenv("YOOMONEY_NOTIFICATION_SECRET")
+
+    response = send_notification(client, fields)
+
+    assert response.status_code == 200
+    status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
+    assert status.json()["status"] == "pending"
 
 
 def test_missing_optional_notification_fields_are_empty_strings(client):
