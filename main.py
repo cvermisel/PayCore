@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -17,6 +18,7 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
 INVOICE_TTL = timedelta(minutes=30)
 AMOUNT_RESERVATION_TTL = INVOICE_TTL
 
@@ -395,37 +397,48 @@ async def yoomoney_official(request: Request, background_tasks: BackgroundTasks)
     notification = {name: (fields.get(name) or [""])[0] for name in names}
     signature_payload = "&".join(
         (
-            notification["notification_type"],
-            notification["operation_id"],
-            notification["amount"],
-            notification["currency"],
-            notification["datetime"],
-            notification["sender"],
-            notification["codepro"],
+            notification.get("notification_type", ""),
+            notification.get("operation_id", ""),
+            notification.get("amount", ""),
+            notification.get("currency", ""),
+            notification.get("datetime", ""),
+            notification.get("sender", ""),
+            notification.get("codepro", ""),
             YOOMONEY_NOTIFICATION_SECRET,
-            notification["label"],
+            notification.get("label", ""),
         )
     )
     expected_hash = hashlib.sha1(signature_payload.encode("utf-8")).hexdigest()
-    if not notification["sha1_hash"] or not hmac.compare_digest(
-        expected_hash, notification["sha1_hash"].lower()
-    ):
+    received_hash = notification.get("sha1_hash", "")
+    if not received_hash or not hmac.compare_digest(expected_hash, received_hash.lower()):
+        logger.warning(
+            "Rejected YooMoney notification signature: form_keys=%s "
+            "notification_type=%r label=%r amount=%r received_sha1_hash=%r "
+            "computed_sha1_hash=%r",
+            sorted(fields),
+            notification.get("notification_type", ""),
+            notification.get("label", ""),
+            notification.get("amount", ""),
+            received_hash,
+            expected_hash,
+        )
         raise HTTPException(status_code=403, detail="Invalid YooMoney signature")
 
-    if not notification["label"]:
+    label = notification.get("label", "")
+    if not label:
         return {"ok": True}
-    if notification["codepro"] == "true" or notification["unaccepted"] == "true":
+    if notification.get("codepro", "") == "true" or notification.get(
+        "unaccepted", ""
+    ) == "true":
         return {"ok": True}
     try:
-        amount = Decimal(notification["amount"]).quantize(Decimal("0.01"))
+        amount = Decimal(notification.get("amount", "")).quantize(Decimal("0.01"))
     except (InvalidOperation, ValueError) as exc:
         raise HTTPException(status_code=400, detail="Invalid payment amount") from exc
     if not amount.is_finite():
         raise HTTPException(status_code=400, detail="Invalid payment amount")
 
-    invoice = await request.app.state.store.approve_payment(
-        notification["label"], amount
-    )
+    invoice = await request.app.state.store.approve_payment(label, amount)
     if invoice and invoice.get("webhook_url"):
         background_tasks.add_task(_deliver_webhook, invoice)
     return {"ok": True}

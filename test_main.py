@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import parse_qs, urlparse
@@ -54,8 +55,12 @@ def notification_fields(invoice_id="", amount="199.17", **overrides):
         "unaccepted": "false",
     }
     fields.update(overrides)
+    return sign_notification(fields)
+
+
+def sign_notification(fields):
     signature_payload = "&".join(
-        fields[key]
+        fields.get(key, "")
         for key in (
             "notification_type",
             "operation_id",
@@ -66,7 +71,7 @@ def notification_fields(invoice_id="", amount="199.17", **overrides):
             "codepro",
         )
     )
-    signature_payload += f"&{NOTIFICATION_SECRET}&{fields['label']}"
+    signature_payload += f"&{NOTIFICATION_SECRET}&{fields.get('label', '')}"
     fields["sha1_hash"] = hashlib.sha1(signature_payload.encode()).hexdigest()
     return fields
 
@@ -110,6 +115,32 @@ def test_signed_empty_label_test_ping_returns_ok(client):
     response = send_notification(client, notification_fields())
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+def test_missing_optional_notification_fields_are_empty_strings(client):
+    fields = notification_fields()
+    for name in ("sender", "codepro", "label"):
+        fields.pop(name)
+    response = send_notification(client, sign_notification(fields))
+    assert response.status_code == 200
+
+
+def test_invalid_signature_logs_diagnostics_without_secret(client, caplog):
+    fields = notification_fields("PAY-LOGTEST", "123.45")
+    computed_hash = fields["sha1_hash"]
+    fields["sha1_hash"] = "invalid-signature"
+
+    with caplog.at_level(logging.WARNING):
+        response = send_notification(client, fields)
+
+    assert response.status_code == 403
+    assert "notification_type='p2p-incoming'" in caplog.text
+    assert "label='PAY-LOGTEST'" in caplog.text
+    assert "amount='123.45'" in caplog.text
+    assert "received_sha1_hash='invalid-signature'" in caplog.text
+    assert f"computed_sha1_hash='{computed_hash}'" in caplog.text
+    assert "form_keys=" in caplog.text
+    assert NOTIFICATION_SECRET not in caplog.text
 
 
 @pytest.mark.parametrize(
