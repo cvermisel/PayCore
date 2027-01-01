@@ -3,13 +3,11 @@ import hashlib
 import hmac
 import html
 import json
-import logging
 import os
-import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlencode
 
@@ -19,12 +17,8 @@ from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-logger = logging.getLogger("paycore")
-INVOICE_TTL = timedelta(minutes=15)
-AMOUNT_RESERVATION_TTL = timedelta(minutes=60)
-AMOUNT_PATTERN = re.compile(
-    r"(?<![\d.,])((?:\d{1,3}(?:[ \u00a0]\d{3})+|\d{1,8})[.,]\d{2})(?![\d.,])"
-)
+INVOICE_TTL = timedelta(minutes=30)
+AMOUNT_RESERVATION_TTL = INVOICE_TTL
 
 
 class InvoiceInput(BaseModel):
@@ -33,14 +27,6 @@ class InvoiceInput(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     base_amount: int = Field(gt=0, le=99_999_999)
     webhook_url: Optional[str] = None
-
-
-def parse_push_amount(text: str) -> Optional[Decimal]:
-    match = AMOUNT_PATTERN.search(text)
-    if not match:
-        return None
-    amount = match.group(1).replace(" ", "").replace("\u00a0", "").replace(",", ".")
-    return Decimal(amount).quantize(Decimal("0.01"))
 
 
 def _invoice_id() -> str:
@@ -100,15 +86,25 @@ class MemoryStore:
                 row["status"] = "expired"
             return row.copy()
 
-    async def approve_amount(self, amount: Decimal) -> Optional[dict[str, Any]]:
+    async def approve_payment(
+        self, label: str, amount: Decimal
+    ) -> Optional[dict[str, Any]]:
         async with self.lock:
             now = datetime.now(timezone.utc)
             for row in self.invoices.values():
                 if row["status"] == "pending" and row["created_at"] <= now - INVOICE_TTL:
                     row["status"] = "expired"
-                elif row["status"] == "pending" and row["exact_amount"] == amount:
-                    row["status"] = "approved"
-                    return row.copy()
+            matches = [
+                row
+                for row in self.invoices.values()
+                if row["status"] == "pending"
+                and row["created_at"] > now - INVOICE_TTL
+                and (row["invoice_id"] == label or row["exact_amount"] == amount)
+            ]
+            if matches:
+                matches.sort(key=lambda row: row["invoice_id"] != label)
+                matches[0]["status"] = "approved"
+                return matches[0].copy()
             return None
 
 
@@ -125,14 +121,14 @@ class PostgresStore:
                     """
                     UPDATE invoices SET status = 'expired'
                     WHERE status = 'pending'
-                      AND created_at <= now() - interval '15 minutes'
+                      AND created_at <= now() - interval '30 minutes'
                     """
                 )
                 occupied_rows = await connection.fetch(
                     """
                     SELECT exact_amount FROM invoices
                     WHERE status = 'pending'
-                      AND created_at > now() - interval '60 minutes'
+                      AND created_at > now() - interval '30 minutes'
                     """
                 )
                 occupied = {Decimal(row["exact_amount"]) for row in occupied_rows}
@@ -170,7 +166,7 @@ class PostgresStore:
                 """
                 UPDATE invoices SET status = 'expired'
                 WHERE invoice_id = $1 AND status = 'pending'
-                  AND created_at <= now() - interval '15 minutes'
+                  AND created_at <= now() - interval '30 minutes'
                 """,
                 invoice_id,
             )
@@ -179,14 +175,16 @@ class PostgresStore:
             )
             return dict(row) if row else None
 
-    async def approve_amount(self, amount: Decimal) -> Optional[dict[str, Any]]:
+    async def approve_payment(
+        self, label: str, amount: Decimal
+    ) -> Optional[dict[str, Any]]:
         async with self.pool.acquire() as connection:
             async with connection.transaction():
                 await connection.execute(
                     """
                     UPDATE invoices SET status = 'expired'
                     WHERE status = 'pending'
-                      AND created_at <= now() - interval '15 minutes'
+                      AND created_at <= now() - interval '30 minutes'
                     """
                 )
                 row = await connection.fetchrow(
@@ -194,12 +192,16 @@ class PostgresStore:
                     UPDATE invoices SET status = 'approved'
                     WHERE invoice_id = (
                         SELECT invoice_id FROM invoices
-                        WHERE status = 'pending' AND exact_amount = $1
-                        ORDER BY created_at LIMIT 1
+                        WHERE status = 'pending'
+                          AND created_at > now() - interval '30 minutes'
+                          AND (invoice_id = $1 OR exact_amount = $2)
+                        ORDER BY (invoice_id = $1) DESC, created_at
+                        LIMIT 1
                         FOR UPDATE SKIP LOCKED
                     )
                     RETURNING *
                     """,
+                    label,
                     amount,
                 )
                 return dict(row) if row else None
@@ -306,107 +308,124 @@ async def checkout(invoice_id: str, request: Request):
 
     amount = Decimal(invoice["exact_amount"])
     amount_text = format(amount, ".2f")
-    amount_copy = html.escape(f"{amount_text} ₽", quote=True)
-    recipient_copy = html.escape(os.getenv("YOOMONEY_RECIPIENT", ""), quote=True)
-    phone_copy = html.escape(os.getenv("YOOMONEY_PHONE", ""), quote=True)
-    wallet = os.getenv("YOOMONEY_WALLET", "")
+    base_url = os.getenv("PUBLIC_BASE_URL", str(request.base_url).rstrip("/")).rstrip("/")
     quickpay_url = "https://yoomoney.ru/quickpay/confirm?" + urlencode(
         {
-            "receiver": wallet,
+            "receiver": os.getenv("YOOMONEY_WALLET", ""),
             "quickpay-form": "button",
             "paymentType": "AC",
             "sum": amount_text,
             "label": invoice_id,
+            "successURL": f"{base_url}/pay/{invoice_id}",
         }
     )
-    sbp_link = os.getenv("YOOMONEY_SBP_LINK", "")
-    recipient = html.escape(os.getenv("YOOMONEY_RECIPIENT", ""))
-    phone = html.escape(os.getenv("YOOMONEY_PHONE", ""))
+    safe_quickpay_url = html.escape(quickpay_url, quote=True)
     safe_project = html.escape(invoice["project_name"])
     safe_title = html.escape(invoice["title"])
     safe_invoice_id = html.escape(invoice_id)
-    amount_literal = json.dumps(amount_text)
     created_ms = int(invoice["created_at"].timestamp() * 1000)
-    sbp_button = (
-        f'<a class="primary" href="{html.escape(sbp_link, quote=True)}" target="_blank" rel="noopener">'
-        "📲 Открыть СБП в банке</a>"
-        if sbp_link
-        else '<button class="primary" disabled>СБП недоступен</button>'
+    expired = invoice["status"] == "expired"
+    checkout_content = (
+        '<div id="expired" class="expired">⌛ Время счёта истекло — создайте новый счёт в боте</div>'
+        if expired
+        else f'<a id="pay-button" class="primary" href="{safe_quickpay_url}">💳 Оплатить {amount_text} ₽ картой РФ</a>'
     )
     html_page = f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="dark"><title>PayCore — оплата</title>
+<meta name="color-scheme" content="dark"><title>WorkScope Pay</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{{color-scheme:dark;--bg:#0b1119;--card:#111b27;--line:#223244;--text:#eef4fb;--muted:#91a1b3;--accent:#69aaff;--green:#55d99a}}
-*{{box-sizing:border-box}}body{{margin:0;background:radial-gradient(ellipse at 50% -20%,#19334d 0,transparent 58%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh;padding:24px 16px;display:grid;place-items:center}}
-.wrap{{width:100%;max-width:440px}}.brand{{font-weight:750;letter-spacing:.08em;color:#c9d8e8;margin:0 0 18px 4px}}.card{{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:24px;box-shadow:0 22px 65px #0005}}
-.project{{font-size:13px;color:var(--muted)}}h1{{font-size:22px;line-height:1.25;margin:6px 0 4px}}.inv{{color:var(--muted);font-size:13px}}.amount{{margin:24px 0 18px;padding:17px;border-radius:16px;background:#0c141e;border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;font-size:28px;font-weight:750;letter-spacing:-.03em}}button,a{{font:inherit}}.copy{{background:#1b2b3d;color:#cce0f5;border:0;border-radius:10px;padding:9px 12px;font-size:13px;cursor:pointer}}.timer{{font-size:13px;color:var(--muted);margin:0 0 20px}}.tabs{{display:grid;grid-template-columns:1fr 1fr;background:#0b141f;padding:4px;border-radius:13px;margin:0 0 18px}}.tab{{border:0;background:transparent;color:var(--muted);padding:11px 5px;border-radius:10px;font-size:13px;cursor:pointer}}.tab.active{{background:#203247;color:white}}.panel{{display:none}}.panel.active{{display:block}}.row{{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}}.label{{color:var(--muted);font-size:13px}}.value{{font-weight:600;overflow-wrap:anywhere;text-align:right}}.primary{{display:block;text-align:center;text-decoration:none;background:#3786ed;color:#fff;border:0;border-radius:13px;padding:15px 12px;font-weight:700;width:100%;margin-top:19px;cursor:pointer}}.primary:disabled{{opacity:.45}}.hint{{color:var(--muted);font-size:12px;margin:14px 2px 0}}#done{{display:none;text-align:center;padding:35px 0 20px}}.check{{width:76px;height:76px;border-radius:50%;background:#163b31;color:var(--green);display:grid;place-items:center;font-size:42px;margin:0 auto 17px;animation:pop .45s ease-out}}@keyframes pop{{from{{transform:scale(.55);opacity:0}}to{{transform:scale(1);opacity:1}}}}.expired{{color:#ffbd75}}
-</style></head><body><main class="wrap"><div class="brand">PAYCORE</div><section class="card" id="checkout">
-<div class="project">{safe_project}</div><h1>{safe_title}</h1><div class="inv">Счёт {safe_invoice_id}</div>
-<div class="amount"><span>{amount_text} ₽</span><button class="copy" data-copy="{amount_copy}">Копировать</button></div>
-<div class="timer">Счёт действует ещё <strong id="timer">15:00</strong></div>
-<div class="tabs"><button class="tab active" data-tab="sbp">СБП • Банк РФ</button><button class="tab" data-tab="card">Банковская карта</button></div>
-<div class="panel active" id="sbp">
-<div class="row"><span class="label">Получатель</span><span class="value">{recipient or "—"} <button class="copy" data-copy="{recipient_copy}">Копировать</button></span></div>
-<div class="row"><span class="label">Телефон</span><span class="value">{phone or "—"} <button class="copy" data-copy="{phone_copy}">Копировать</button></span></div>
-{sbp_button}<p class="hint">Проверьте сумму перед подтверждением перевода.</p>
-</div><div class="panel" id="card">
-<p class="hint">Оплатите точную сумму через защищённую форму YooMoney.</p><a class="primary" href="{html.escape(quickpay_url, quote=True)}" target="_blank" rel="noopener">Оплатить картой в YooMoney</a>
-</div><div id="done"><div class="check">✓</div><h2>Оплата получена</h2><p class="hint">Спасибо! Можно вернуться в Telegram.</p></div>
+:root{{color-scheme:dark;--bg:#09111c;--card:#111d2b;--line:#24364a;--text:#eff5fc;--muted:#91a2b5;--blue:#478ff0;--green:#55dda0}}
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;padding:24px 16px;display:grid;place-items:center;background:radial-gradient(ellipse at 50% -15%,#244565,transparent 55%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}}
+.wrap{{width:100%;max-width:420px}}.brand{{font-size:14px;font-weight:750;letter-spacing:.1em;color:#c9d8e8;margin:0 0 18px 4px}}.card{{background:var(--card);border:1px solid var(--line);border-radius:24px;padding:25px;box-shadow:0 22px 65px #0005}}
+.badge{{display:inline-block;background:#1b3046;color:#c3dbf3;padding:6px 11px;border-radius:20px;font-size:12px;font-weight:600}}h1{{font-size:22px;line-height:1.3;margin:19px 0 5px}}.inv{{font-size:13px;color:var(--muted)}}.amount{{font-size:34px;font-weight:760;letter-spacing:-.04em;margin:27px 0 5px}}.timer{{font-size:13px;color:var(--muted);margin:0 0 22px}}.primary{{display:block;text-align:center;text-decoration:none;background:linear-gradient(110deg,#3982ed,#4e9cf8);color:#fff;border-radius:14px;padding:16px 12px;font-weight:700;box-shadow:0 8px 25px #2875dd35;transition:transform .15s,filter .15s}}.primary:hover{{filter:brightness(1.08);transform:translateY(-1px)}}.footer{{border-top:1px solid var(--line);margin-top:23px;padding-top:17px;color:var(--muted);font-size:13px;text-align:center}}.expired{{border-radius:12px;background:#3a291c;color:#ffd093;padding:14px;font-size:13px;text-align:center}}#done{{display:none;text-align:center;padding:24px 0 5px;opacity:0;transform:translateY(8px);transition:opacity .4s,transform .4s}}#done.visible{{opacity:1;transform:translateY(0)}}.check{{width:70px;height:70px;border-radius:50%;background:#153c30;color:var(--green);display:grid;place-items:center;font-size:40px;margin:0 auto 15px;animation:pop .45s ease-out}}@keyframes pop{{from{{transform:scale(.5)}}to{{transform:scale(1)}}}}
+</style></head><body><main class="wrap"><div class="brand">WorkScope Pay</div><section class="card" id="checkout">
+<span class="badge">{safe_project}</span><h1>{safe_title}</h1><div class="inv">Счёт №{safe_invoice_id}</div>
+<div class="amount">{amount_text} ₽</div>
+<div class="timer">Счёт действует ещё <strong id="timer">30:00</strong></div>
+{checkout_content}
+<div id="done"><div class="check">✓</div><h2>✅ Оплата получена</h2></div>
+<div class="footer" id="status-footer">Безопасная оплата картой через YooMoney</div>
 </section></main>
 <script>
-const invoiceId={json.dumps(invoice_id)}, createdAt={created_ms}, amountText={amount_literal};
-async function copyText(value,button){{try{{await navigator.clipboard.writeText(value);const old=button.textContent;button.textContent='Готово';setTimeout(()=>button.textContent=old,1200)}}catch(e){{button.textContent='Не удалось';setTimeout(()=>button.textContent='Копировать',1200)}}}}
-document.querySelectorAll('[data-copy]').forEach(button=>button.addEventListener('click',()=>copyText(button.dataset.copy,button)));
-document.querySelectorAll('.tab').forEach(tab=>tab.addEventListener('click',()=>{{document.querySelectorAll('.tab,.panel').forEach(el=>el.classList.remove('active'));tab.classList.add('active');document.getElementById(tab.dataset.tab).classList.add('active')}}));
-function tick(){{const left=Math.max(0,900-Math.floor((Date.now()-createdAt)/1000));document.getElementById('timer').textContent=String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0');if(!left)document.getElementById('timer').classList.add('expired')}}
-tick();setInterval(tick,1000);
-async function poll(){{try{{const response=await fetch('/api/v1/invoices/'+encodeURIComponent(invoiceId)+'/status');if(!response.ok)return;const data=await response.json();if(data.status==='approved'){{document.getElementById('done').style.display='block';document.querySelectorAll('.amount,.timer,.tabs,.panel').forEach(el=>el.style.display='none');clearInterval(pollTimer);setTimeout(()=>window.Telegram?.WebApp?.close(),2000)}}else if(data.status==='expired'){{document.getElementById('timer').textContent='Срок оплаты истёк';document.getElementById('timer').classList.add('expired');clearInterval(pollTimer)}}}}catch(e){{console.error('Payment status check failed',e)}}}}
-const pollTimer=setInterval(poll,2000);poll();
+const invoiceId={json.dumps(invoice_id)}, createdAt={created_ms}, initialStatus={json.dumps(invoice["status"])};
+const timer=document.getElementById('timer'), payButton=document.getElementById('pay-button');
+function showExpired(){{if(payButton)payButton.remove();if(timer)timer.textContent='⌛ Время счёта истекло — создайте новый счёт в боте';}}
+function tick(){{const left=Math.max(0,1800-Math.floor((Date.now()-createdAt)/1000));if(timer)timer.textContent=String(Math.floor(left/60)).padStart(2,'0')+':'+String(left%60).padStart(2,'0');if(!left){{showExpired();clearInterval(timerId)}}}}
+let timerId=setInterval(tick,1000);tick();
+function showApproved(){{if(timerId)clearInterval(timerId);if(payButton)payButton.remove();if(timer)timer.parentElement.remove();document.getElementById('status-footer').remove();const done=document.getElementById('done');done.style.display='block';requestAnimationFrame(()=>done.classList.add('visible'));setTimeout(()=>window.Telegram?.WebApp?.close(),2000)}}
+if(initialStatus==='approved')showApproved();else if(initialStatus==='expired')showExpired();
+let pollTimer;
+async function poll(){{try{{const response=await fetch('/api/v1/invoices/'+encodeURIComponent(invoiceId)+'/status');if(!response.ok)return;const data=await response.json();if(data.status==='approved'){{clearInterval(pollTimer);showApproved()}}else if(data.status==='expired'){{clearInterval(pollTimer);showExpired()}}}}catch(error){{console.error('Payment status check failed',error)}}}}
+if(initialStatus==='pending'){{poll();pollTimer=setInterval(poll,2000)}}
 </script></body></html>"""
     return HTMLResponse(html_page)
 
 
-async def _push_credentials(request: Request) -> tuple[str, str]:
-    secret = request.headers.get("X-Webhook-Secret") or request.headers.get(
-        "X-Push-Secret", ""
+@app.post("/webhook/yoomoney-official")
+async def yoomoney_official(request: Request, background_tasks: BackgroundTasks):
+    YOOMONEY_NOTIFICATION_SECRET = os.getenv(
+        "YOOMONEY_NOTIFICATION_SECRET", ""
+    ).strip()
+    if not YOOMONEY_NOTIFICATION_SECRET:
+        raise HTTPException(
+            status_code=503, detail="YOOMONEY_NOTIFICATION_SECRET is not configured"
+        )
+
+    if request.headers.get("content-type", "").split(";", 1)[0].lower() != (
+        "application/x-www-form-urlencoded"
+    ):
+        raise HTTPException(status_code=415, detail="Expected form-encoded notification")
+    fields = parse_qs(
+        (await request.body()).decode("utf-8", errors="replace"),
+        keep_blank_values=True,
     )
-    text = ""
-    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
-    if content_type == "application/json":
-        try:
-            data = await request.json()
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
-        if isinstance(data, dict):
-            secret = secret or str(data.get("secret", ""))
-            text = str(data.get("text", data.get("message", "")))
-    elif content_type == "application/x-www-form-urlencoded":
-        fields = parse_qs((await request.body()).decode("utf-8", errors="replace"))
-        secret = secret or (fields.get("secret") or [""])[0]
-        text = (fields.get("text") or fields.get("message") or [""])[0]
-    if not text:
-        text = request.query_params.get("text", request.query_params.get("message", ""))
-    if not secret:
-        secret = request.query_params.get("secret", "")
-    return secret, text
+    names = (
+        "notification_type",
+        "operation_id",
+        "amount",
+        "currency",
+        "datetime",
+        "sender",
+        "codepro",
+        "label",
+        "sha1_hash",
+        "unaccepted",
+    )
+    notification = {name: (fields.get(name) or [""])[0] for name in names}
+    signature_payload = "&".join(
+        (
+            notification["notification_type"],
+            notification["operation_id"],
+            notification["amount"],
+            notification["currency"],
+            notification["datetime"],
+            notification["sender"],
+            notification["codepro"],
+            YOOMONEY_NOTIFICATION_SECRET,
+            notification["label"],
+        )
+    )
+    expected_hash = hashlib.sha1(signature_payload.encode("utf-8")).hexdigest()
+    if not notification["sha1_hash"] or not hmac.compare_digest(
+        expected_hash, notification["sha1_hash"].lower()
+    ):
+        raise HTTPException(status_code=403, detail="Invalid YooMoney signature")
 
+    if not notification["label"]:
+        return {"ok": True}
+    if notification["codepro"] == "true" or notification["unaccepted"] == "true":
+        return {"ok": True}
+    try:
+        amount = Decimal(notification["amount"]).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid payment amount") from exc
+    if not amount.is_finite():
+        raise HTTPException(status_code=400, detail="Invalid payment amount")
 
-@app.post("/webhook/yoomoney-push")
-async def yoomoney_push(request: Request, background_tasks: BackgroundTasks):
-    expected_secret = os.getenv("PUSH_WEBHOOK_SECRET", "")
-    if not expected_secret:
-        raise HTTPException(status_code=503, detail="PUSH_WEBHOOK_SECRET is not configured")
-    supplied_secret, text = await _push_credentials(request)
-    if not supplied_secret or not hmac.compare_digest(supplied_secret, expected_secret):
-        raise HTTPException(status_code=401, detail="Invalid push secret")
-    amount = parse_push_amount(text)
-    if amount is None:
-        raise HTTPException(status_code=400, detail="No payment amount found in push")
-    invoice = await request.app.state.store.approve_amount(amount)
-    if invoice is None:
-        return {"matched": False}
-    if invoice.get("webhook_url"):
+    invoice = await request.app.state.store.approve_payment(
+        notification["label"], amount
+    )
+    if invoice and invoice.get("webhook_url"):
         background_tasks.add_task(_deliver_webhook, invoice)
-    return {"matched": True, "invoice_id": invoice["invoice_id"], "status": "approved"}
+    return {"ok": True}

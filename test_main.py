@@ -1,7 +1,9 @@
 import hashlib
 import hmac
 import json
+from datetime import timedelta
 from decimal import Decimal
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
@@ -9,12 +11,16 @@ from fastapi.testclient import TestClient
 
 import main
 
+NOTIFICATION_SECRET = "test-yoomoney-secret"
+
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("MASTER_API_KEY", "test-api-key")
-    monkeypatch.setenv("PUSH_WEBHOOK_SECRET", "test-push-secret")
+    monkeypatch.setenv("YOOMONEY_NOTIFICATION_SECRET", f" {NOTIFICATION_SECRET} ")
+    monkeypatch.setenv("YOOMONEY_WALLET", "410000000000000")
     monkeypatch.setenv("WEBHOOK_SIGNING_SECRET", "test-signing-secret")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://pay.example")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     with TestClient(main.app) as test_client:
         yield test_client
@@ -24,7 +30,7 @@ def create_invoice(client, **overrides):
     payload = {
         "project_name": "Demo",
         "external_user_id": "user-7",
-        "title": "Order",
+        "title": "Подписка WorkScope Pro (30 дней)",
         "base_amount": 199,
     }
     payload.update(overrides)
@@ -33,6 +39,40 @@ def create_invoice(client, **overrides):
     )
     assert response.status_code == 200
     return response.json()
+
+
+def notification_fields(invoice_id="", amount="199.17", **overrides):
+    fields = {
+        "notification_type": "p2p-incoming",
+        "operation_id": "test-operation-123",
+        "amount": amount,
+        "currency": "643",
+        "datetime": "2027-01-01T00:00:00Z",
+        "sender": "410000000000000",
+        "codepro": "false",
+        "label": invoice_id,
+        "unaccepted": "false",
+    }
+    fields.update(overrides)
+    signature_payload = "&".join(
+        fields[key]
+        for key in (
+            "notification_type",
+            "operation_id",
+            "amount",
+            "currency",
+            "datetime",
+            "sender",
+            "codepro",
+        )
+    )
+    signature_payload += f"&{NOTIFICATION_SECRET}&{fields['label']}"
+    fields["sha1_hash"] = hashlib.sha1(signature_payload.encode()).hexdigest()
+    return fields
+
+
+def send_notification(client, fields):
+    return client.post("/webhook/yoomoney-official", data=fields)
 
 
 def test_invoice_amounts_are_unique(client):
@@ -44,61 +84,97 @@ def test_invoice_amounts_are_unique(client):
     }
 
 
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("Поступление 199.17 RUB", Decimal("199.17")),
-        ("Зачислено 1 299,17 ₽", Decimal("1299.17")),
-        ("No amount here", None),
-    ],
-)
-def test_yoomoney_push_amount_parsing(text, expected):
-    assert main.parse_push_amount(text) == expected
-
-
-def test_status_polling_approves_matching_invoice(client):
+def test_yoomoney_notification_validates_sha1_signature(client):
     invoice = create_invoice(client)
-    push = client.post(
-        "/webhook/yoomoney-push",
-        headers={"X-Push-Secret": "test-push-secret"},
-        json={"text": f"Поступление {invoice['exact_amount']} ₽"},
+    fields = notification_fields(invoice["invoice_id"], "1.00")
+    response = send_notification(client, fields)
+    assert response.status_code == 200
+    status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
+    assert status.json()["status"] == "approved"
+
+    fields["sha1_hash"] = "0" * 40
+    assert send_notification(client, fields).status_code == 403
+
+
+def test_yoomoney_notification_matches_by_amount_without_label(client):
+    invoice = create_invoice(client)
+    response = send_notification(
+        client, notification_fields("unknown-invoice", str(invoice["exact_amount"]))
     )
-    assert push.status_code == 200
+    assert response.status_code == 200
     status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
     assert status.json()["status"] == "approved"
 
 
-@pytest.mark.parametrize(
-    "location", ["query", "json", "form", "webhook_header", "push_header"]
-)
-def test_push_accepts_secret_from_any_supported_location(client, location):
-    invoice = create_invoice(client)
-    text = f"Поступление {invoice['exact_amount']} ₽"
-    url = "/webhook/yoomoney-push"
-    if location == "query":
-        response = client.post(
-            url, params={"secret": "test-push-secret"}, json={"text": text}
-        )
-    elif location == "json":
-        response = client.post(
-            url, json={"secret": "test-push-secret", "text": text}
-        )
-    elif location == "form":
-        response = client.post(
-            url, data={"secret": "test-push-secret", "text": text}
-        )
-    else:
-        header_name = (
-            "X-Webhook-Secret" if location == "webhook_header" else "X-Push-Secret"
-        )
-        response = client.post(
-            url, headers={header_name: "test-push-secret"}, json={"text": text}
-        )
+def test_signed_empty_label_test_ping_returns_ok(client):
+    response = send_notification(client, notification_fields())
     assert response.status_code == 200
-    assert response.json()["invoice_id"] == invoice["invoice_id"]
+    assert response.json() == {"ok": True}
 
 
-def test_push_delivers_signed_webhook(client, monkeypatch):
+@pytest.mark.parametrize(
+    "held_fields", [{"codepro": "true"}, {"unaccepted": "true"}]
+)
+def test_held_payment_does_not_approve_invoice(client, held_fields):
+    invoice = create_invoice(client)
+    response = send_notification(
+        client,
+        notification_fields(
+            invoice["invoice_id"], str(invoice["exact_amount"]), **held_fields
+        ),
+    )
+    assert response.status_code == 200
+    status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
+    assert status.json()["status"] == "pending"
+
+
+def test_checkout_is_single_card_payment_with_expiration(client):
+    invoice = create_invoice(client)
+    response = client.get(f"/pay/{invoice['invoice_id']}")
+    assert response.status_code == 200
+    page = response.text
+    assert "WorkScope Pay" in page
+    assert "Подписка WorkScope Pro (30 дней)" in page
+    assert "💳 Оплатить" in page
+    assert "Банковская карта" not in page
+    assert "СБП" not in page
+    assert "Телефон" not in page
+    quickpay = urlparse(
+        page.split('href="', 1)[1].split('"', 1)[0].replace("&amp;", "&")
+    )
+    query = parse_qs(quickpay.query)
+    assert quickpay.scheme == "https"
+    assert quickpay.netloc == "yoomoney.ru"
+    assert quickpay.path == "/quickpay/confirm"
+    assert query["receiver"] == ["410000000000000"]
+    assert query["quickpay-form"] == ["button"]
+    assert query["paymentType"] == ["AC"]
+    assert query["sum"] == [format(Decimal(invoice["exact_amount"]), ".2f")]
+    assert query["label"] == [invoice["invoice_id"]]
+    assert query["successURL"] == [
+        f"https://pay.example/pay/{invoice['invoice_id']}"
+    ]
+
+
+def test_invoice_expires_after_30_minutes_and_cannot_be_paid(client):
+    invoice = create_invoice(client)
+    row = client.app.state.store.invoices[invoice["invoice_id"]]
+    row["created_at"] -= timedelta(minutes=30, seconds=1)
+
+    status = client.get(f"/api/v1/invoices/{invoice['invoice_id']}/status")
+    assert status.json()["status"] == "expired"
+    page = client.get(f"/pay/{invoice['invoice_id']}")
+    assert "⌛ Время счёта истекло — создайте новый счёт в боте" in page.text
+    assert "id=\"pay-button\"" not in page.text
+
+    response = send_notification(
+        client, notification_fields(invoice["invoice_id"], str(invoice["exact_amount"]))
+    )
+    assert response.status_code == 200
+    assert client.app.state.store.invoices[invoice["invoice_id"]]["status"] == "expired"
+
+
+def test_official_notification_delivers_signed_merchant_webhook(client, monkeypatch):
     delivered = {}
 
     class FakeAsyncClient:
@@ -116,13 +192,9 @@ def test_push_delivers_signed_webhook(client, monkeypatch):
             return httpx.Response(200, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(main.httpx, "AsyncClient", FakeAsyncClient)
-    invoice = create_invoice(
-        client, webhook_url="https://merchant.example/webhook"
-    )
-    response = client.post(
-        "/webhook/yoomoney-push",
-        headers={"X-Push-Secret": "test-push-secret"},
-        json={"text": f"Поступление {invoice['exact_amount']} ₽"},
+    invoice = create_invoice(client, webhook_url="https://merchant.example/webhook")
+    response = send_notification(
+        client, notification_fields(invoice["invoice_id"], str(invoice["exact_amount"]))
     )
     assert response.status_code == 200
     payload = json.loads(delivered["body"])
